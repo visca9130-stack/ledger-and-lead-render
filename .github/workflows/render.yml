@@ -1,0 +1,185 @@
+# Ledger & Lead render runner (public repo, code only).
+# - Episode files are pulled from the private repo with a read-only deploy key and live only on the runners.
+# - Every piece is encrypted on the machine that made it, before upload.
+# - The finished video is locked with a public key; only the holder of the private key can open it.
+# - Everything uploaded here expires after 1 day; pieces are deleted as soon as the video is joined.
+name: Render episode
+
+on:
+  workflow_dispatch:
+    inputs:
+      composition:
+        description: Composition id
+        required: true
+      output:
+        description: Output file name (e.g. ep04.mp4)
+        required: true
+      scale:
+        description: "1.3333333333333333 = 2560x1440"
+        required: true
+        default: "1.3333333333333333"
+      chunks:
+        description: Video machines (19 + 1 audio machine = 20 at once)
+        required: true
+        default: "19"
+      frames:
+        description: "Optional frame range for a test, e.g. 0-959"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+env:
+  COMP: ${{ inputs.composition }}
+  SCALE: ${{ inputs.scale }}
+  OUT: ${{ inputs.output }}
+  PRIVATE_REPO: visca9130-stack/ledger-and-lead.
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      range: ${{ steps.plan.outputs.range }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: ep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund --loglevel=error
+        working-directory: ep
+      - id: plan
+        working-directory: ep
+        run: node scripts/ci/plan.mjs "$COMP" "${{ inputs.chunks }}" "${{ inputs.frames }}"
+
+  video:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: true
+      matrix:
+        chunk: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: ep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund --loglevel=error && npx remotion browser ensure
+        working-directory: ep
+      - name: Render piece ${{ matrix.chunk.i }}
+        working-directory: ep
+        run: >
+          npx remotion render "$COMP" "$RUNNER_TEMP/piece.mp4"
+          --frames=${{ matrix.chunk.start }}-${{ matrix.chunk.end }}
+          --muted --scale="$SCALE" --concurrency=2 --timeout=240000 --log=error
+      - name: Encrypt piece on this machine
+        env:
+          CHUNK_KEY: ${{ secrets.CHUNK_KEY }}
+        run: |
+          mkdir -p enc
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHUNK_KEY \
+            -in "$RUNNER_TEMP/piece.mp4" -out "enc/chunk-${{ matrix.chunk.i }}.bin"
+          shred -u "$RUNNER_TEMP/piece.mp4"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk.i }}
+          path: enc/chunk-${{ matrix.chunk.i }}.bin
+          retention-days: 1
+          compression-level: 0
+
+  audio:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ssh-key: ${{ secrets.PRIVATE_REPO_DEPLOY_KEY }}
+          path: ep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund --loglevel=error && npx remotion browser ensure
+        working-directory: ep
+      - working-directory: ep
+        run: npx remotion render "$COMP" "$RUNNER_TEMP/audio.wav" --codec=wav --frames=${{ needs.plan.outputs.range }} --timeout=240000 --log=error
+      - name: Encrypt audio on this machine
+        env:
+          CHUNK_KEY: ${{ secrets.CHUNK_KEY }}
+        run: |
+          mkdir -p enc
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:CHUNK_KEY -in "$RUNNER_TEMP/audio.wav" -out enc/audio.bin
+          shred -u "$RUNNER_TEMP/audio.wav"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio
+          path: enc/audio.bin
+          retention-days: 1
+          compression-level: 0
+
+  stitch:
+    needs: [video, audio]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: enc
+          merge-multiple: true
+      - name: Decrypt pieces, join, add sound
+        env:
+          CHUNK_KEY: ${{ secrets.CHUNK_KEY }}
+        run: |
+          sudo apt-get -qq update >/dev/null && sudo apt-get -qq install -y ffmpeg >/dev/null
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"
+          for f in enc/*.bin; do
+            b=$(basename "$f" .bin)
+            ext=mp4; [ "$b" = audio ] && ext=wav
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:CHUNK_KEY -in "$f" -out "$W/$b.$ext"
+          done
+          ls "$W"/chunk-*.mp4 | sort | sed "s/.*/file '&'/" > "$W/list.txt"
+          ffmpeg -v error -y -f concat -safe 0 -i "$W/list.txt" -i "$W/audio.wav" \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 320k -shortest -movflags +faststart "$W/video.mp4"
+          ffprobe -v error -show_entries stream=codec_type,width,height:format=duration,size -of compact "$W/video.mp4"
+      - name: Lock the finished video (only the private key can open it)
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p locked
+          openssl rand -hex 32 > "$W/k"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:"$W/k" -in "$W/video.mp4" -out locked/video.bin
+          openssl pkeyutl -encrypt -pubin -inkey video_public.pem -pkeyopt rsa_padding_mode:oaep -in "$W/k" -out locked/key.bin
+          sha256sum locked/video.bin | tee locked/video.bin.sha256
+          shred -u "$W"/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: locked-${{ inputs.output }}
+          path: locked/
+          retention-days: 1
+          compression-level: 0
+
+  cleanup:
+    needs: [plan, video, audio, stitch]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the encrypted pieces (keep only the locked video)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | select(.name | startswith("locked-") | not) | .id' |
+          while read id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
